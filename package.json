@@ -1,0 +1,21 @@
+{
+  "name": "spotify2tidal",
+  "version": "1.0.0",
+  "description": "transfer Spotify data to Tidal",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc --noEmit -p tsconfig.json",
+    "start": "node dist/index.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "author": "sunnc",
+  "license": "ISC",
+  "dependencies": {
+    "node": "^24.15.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.9.1",
+    "typescript": "^5.9.3"
+  }
+}
