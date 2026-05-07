@@ -1,8 +1,8 @@
 import {
   getAllFollowedArtists,
-  getAllPlaylistTracks,
   getAllUserPlaylists,
   getAllUserSavedAlbums,
+  iteratePlaylistTracks,
 } from "./helpers/spotify.helper";
 import {
   addTidalPlaylistTracks,
@@ -19,20 +19,23 @@ import {
   PlaylistTransferResult,
   SpotifyAlbumGrouping,
   SpotifyArtistGrouping,
-  SpotifyTrackGrouping,
   TidalAlbumCandidate,
   TidalArtistCandidate,
   TidalTrackCandidate,
   TidalPlaylistInput,
+  TransferProgressReporter,
+  TransferStopChecker,
   TransferAlbumsOptions,
   TransferPlaylistsOptions,
 } from "./types/migration.types";
 import { SpotifyArtist, SpotifyPlaylist, SpotifySavedAlbum, SpotifyTrack } from "./types/spotify.types";
+import { TidalArtist } from "./types/tidal.types";
 
-const TIDAL_ALBUM_BATCH_SIZE = 20;
-const TIDAL_PLAYLIST_TRACK_BATCH_SIZE = 100;
+const TIDAL_COLLECTION_BATCH_SIZE = 20;
+const TIDAL_PLAYLIST_TRACK_BATCH_SIZE = 20;
 const TIDAL_PLAYLIST_NAME_MAX_LENGTH = 100;
 const TIDAL_PLAYLIST_DESCRIPTION_MAX_LENGTH = 500;
+const TRANSFER_CANCELLED_MESSAGE = "Transfer stopped by user";
 
 const normalizeText = (value: string): string => {
   return value
@@ -56,14 +59,166 @@ const sanitizePlainText = (value: string, maxLength: number): string => {
     .slice(0, maxLength);
 };
 
-const chunkArray = <TItem>(items: TItem[], size: number): TItem[][] => {
-  const chunks: TItem[][] = [];
+const createProgressTracker = (onProgress?: TransferProgressReporter) => {
+  let completedSteps = 0;
+  let totalSteps = 0;
 
-  for (let index = 0; index < items.length; index += size) {
-    chunks.push(items.slice(index, index + size));
+  const emit = async (
+    phase: string,
+    detail: string,
+    options?: {
+      logMessage?: string;
+      logPayload?: unknown;
+    },
+  ): Promise<void> => {
+    if (!onProgress) {
+      return;
+    }
+
+    await onProgress({
+      completedSteps,
+      detail,
+      logMessage: options?.logMessage,
+      logPayload: options?.logPayload,
+      phase,
+      totalSteps,
+    });
+  };
+
+  return {
+    plan: async (steps: number, phase: string, detail: string): Promise<void> => {
+      totalSteps += steps;
+      await emit(phase, detail);
+    },
+    step: async (
+      phase: string,
+      detail: string,
+      options?: {
+        logMessage?: string;
+        logPayload?: unknown;
+      },
+    ): Promise<void> => {
+      completedSteps += 1;
+      await emit(phase, detail, options);
+    },
+  };
+};
+
+const throwIfStopped = async (shouldStop?: TransferStopChecker): Promise<void> => {
+  if ((await shouldStop?.()) === true) {
+    throw new Error(TRANSFER_CANCELLED_MESSAGE);
+  }
+};
+
+const transferPlaylistTracks = async ({
+  spotifyAccessToken,
+  spotifyPlaylist,
+  tidalAccessToken,
+  countryCode,
+  limit,
+  onProgress,
+  shouldStop,
+  resolveTidalTrackId,
+}: {
+  spotifyAccessToken: string;
+  spotifyPlaylist: SpotifyPlaylist;
+  tidalAccessToken: string;
+  countryCode?: string;
+  limit?: number;
+  onProgress?: TransferProgressReporter;
+  shouldStop?: TransferStopChecker;
+  resolveTidalTrackId?: (track: TidalTrackCandidate) => Promise<string | null>;
+}): Promise<PlaylistTransferResult> => {
+  const progress = createProgressTracker(onProgress);
+  const trackResolver =
+    resolveTidalTrackId ??
+    ((track: TidalTrackCandidate) =>
+      resolveTidalTrackIdFromSpotifyTrack(track, tidalAccessToken, countryCode));
+  const tidalPlaylistInput = mapSpotifyPlaylistToTidalPlaylistInput(spotifyPlaylist);
+  const skippedTracks: TidalTrackCandidate[] = [];
+  const transferredTrackIds: string[] = [];
+  const pendingTrackIds: string[] = [];
+  let uploadedBatchCount = 0;
+
+  await progress.plan(
+    spotifyPlaylist.tracks.total + 1,
+    "playlists",
+    `Preparing ${spotifyPlaylist.name}`,
+  );
+
+  const tidalResponse = await createTidalPlaylist({
+    accessToken: tidalAccessToken,
+    ...tidalPlaylistInput,
+  });
+  await progress.step("playlists", `Created TIDAL playlist ${tidalPlaylistInput.name}`, {
+    logMessage: `TIDAL playlist created for ${spotifyPlaylist.name}`,
+    logPayload: tidalResponse,
+  });
+
+  const flushPendingTrackIds = async (): Promise<void> => {
+    await throwIfStopped(shouldStop);
+
+    if (pendingTrackIds.length === 0) {
+      return;
+    }
+
+    uploadedBatchCount += 1;
+    await progress.plan(1, "playlists", `Uploading track batch ${uploadedBatchCount} for ${spotifyPlaylist.name}`);
+    const batch = pendingTrackIds.splice(0, pendingTrackIds.length);
+    const tidalBatchResponse = await addTidalPlaylistTracks({
+      accessToken: tidalAccessToken,
+      countryCode,
+      playlistId: tidalResponse.data.id,
+      trackIds: batch,
+    });
+    await progress.step("playlists", `Uploaded track batch ${uploadedBatchCount} for ${spotifyPlaylist.name}`, {
+      logMessage: `TIDAL playlist track batch ${uploadedBatchCount} for ${spotifyPlaylist.name}`,
+      logPayload: tidalBatchResponse ?? null,
+    });
+  };
+
+  for await (const playlistTrackPage of iteratePlaylistTracks(
+    spotifyAccessToken,
+    spotifyPlaylist.id,
+    limit,
+  )) {
+    await throwIfStopped(shouldStop);
+
+    for (const playlistTrack of playlistTrackPage) {
+      await throwIfStopped(shouldStop);
+
+      if (playlistTrack.track === null || playlistTrack.is_local) {
+        await progress.step("playlists", `Skipped unavailable track in ${spotifyPlaylist.name}`);
+        continue;
+      }
+
+      const candidate = mapSpotifyTrackToTidalCandidate(playlistTrack.track);
+      const tidalTrackId = await trackResolver(candidate);
+
+      if (tidalTrackId === null) {
+        skippedTracks.push(candidate);
+        await progress.step("playlists", `Skipped track ${candidate.name}`);
+        continue;
+      }
+
+      pendingTrackIds.push(tidalTrackId);
+      transferredTrackIds.push(tidalTrackId);
+      await progress.step("playlists", `Matched track ${candidate.name}`);
+
+      if (pendingTrackIds.length === TIDAL_PLAYLIST_TRACK_BATCH_SIZE) {
+        await flushPendingTrackIds();
+      }
+    }
   }
 
-  return chunks;
+  await flushPendingTrackIds();
+
+  return {
+    skippedTracks,
+    spotifyPlaylist,
+    tidalPlaylist: tidalResponse.data,
+    transferredTrackIds,
+  };
 };
 
 export const mapSpotifyPlaylistToTidalPlaylistInput = (
@@ -129,6 +284,27 @@ export const buildTidalArtistSearchQuery = (artist: TidalArtistCandidate): strin
   return artist.name;
 };
 
+const getIncludedTidalArtist = (
+  response: { included?: unknown[] },
+  artistId: string,
+): TidalArtist | undefined => {
+  return response.included?.find((includedItem): includedItem is TidalArtist => {
+    if (includedItem === null || typeof includedItem !== "object") {
+      return false;
+    }
+
+    const possibleArtist = includedItem as Partial<TidalArtist>;
+    return possibleArtist.id === artistId && possibleArtist.type === "artists";
+  });
+};
+
+const getTidalArtistName = (
+  response: { included?: unknown[] },
+  artist: TidalArtist,
+): string | undefined => {
+  return artist.attributes?.name ?? getIncludedTidalArtist(response, artist.id)?.attributes?.name;
+};
+
 export const resolveTidalAlbumIdFromSpotifyAlbum = async (
   album: TidalAlbumCandidate,
   tidalAccessToken: string,
@@ -184,24 +360,57 @@ export const resolveTidalArtistIdFromSpotifyArtist = async (
   tidalAccessToken: string,
   countryCode?: string,
 ): Promise<string | null> => {
+  const query = buildTidalArtistSearchQuery(artist);
+  console.log("[artist transfer] resolving artist", {
+    countryCode,
+    query,
+    spotifyArtistId: artist.spotifyArtistId,
+    spotifyUri: artist.spotifyUri,
+  });
+
   const response = await searchTidalArtists({
     accessToken: tidalAccessToken,
     countryCode,
-    query: buildTidalArtistSearchQuery(artist),
+    query,
+  });
+
+  console.log("[artist transfer] search results", {
+    count: response.data.length,
+    query,
+    results: response.data.slice(0, 5).map((tidalArtist) => ({
+      id: tidalArtist.id,
+      name: getTidalArtistName(response, tidalArtist),
+      type: tidalArtist.type,
+    })),
+    spotifyArtistId: artist.spotifyArtistId,
   });
 
   if (response.data.length === 0) {
+    console.log("[artist transfer] no TIDAL match", {
+      name: artist.name,
+      spotifyArtistId: artist.spotifyArtistId,
+    });
     return null;
   }
 
   const normalizedName = normalizeText(artist.name);
 
   const exactNameMatch = response.data.find((tidalArtist) => {
-    const tidalName = tidalArtist.attributes?.name;
+    const tidalName = getTidalArtistName(response, tidalArtist);
     return tidalName !== undefined && normalizeText(tidalName) === normalizedName;
   });
 
-  return exactNameMatch?.id ?? response.data[0]?.id ?? null;
+  const selectedArtist = exactNameMatch ?? response.data[0] ?? null;
+  const selectedArtistName = selectedArtist ? getTidalArtistName(response, selectedArtist) : undefined;
+  console.log("[artist transfer] selected TIDAL artist", {
+    matchedBy: exactNameMatch ? "exact-name" : "first-result",
+    spotifyArtistId: artist.spotifyArtistId,
+    spotifyName: artist.name,
+    tidalArtistId: selectedArtist?.id ?? null,
+    tidalName: selectedArtistName,
+  });
+
+  return selectedArtist?.id ?? null;
 };
 
 export const mapFollowedSpotifyArtistsToTidalCandidates = async (
@@ -221,6 +430,8 @@ export const transferArtists = async ({
   tidalUserId,
   countryCode,
   limit,
+  onProgress,
+  shouldStop,
   resolveTidalArtistId,
 }: {
   spotifyAccessToken: string;
@@ -228,32 +439,76 @@ export const transferArtists = async ({
   tidalUserId: string;
   countryCode?: string;
   limit?: number;
+  onProgress?: TransferProgressReporter;
+  shouldStop?: TransferStopChecker;
   resolveTidalArtistId?: (artist: TidalArtistCandidate) => Promise<string | null>;
 }): Promise<ArtistTransferResult> => {
   const groupedArtists = await mapFollowedSpotifyArtistsToTidalCandidates(spotifyAccessToken, limit);
   const transferredArtistIds: string[] = [];
   const skipped: TidalArtistCandidate[] = [];
-  const resolvedArtistIds = new Set<string>();
+  const pendingArtistIds: string[] = [];
+  const progress = createProgressTracker(onProgress);
   const artistResolver =
     resolveTidalArtistId ??
     ((artist: TidalArtistCandidate) =>
       resolveTidalArtistIdFromSpotifyArtist(artist, tidalAccessToken, countryCode));
 
+  console.log("[artist transfer] starting followed artist transfer", {
+    countryCode,
+    limit,
+    spotifyArtistCount: groupedArtists.length,
+    tidalUserId,
+  });
+
+  await progress.plan(groupedArtists.length, "artists", "Matching Spotify artists in TIDAL");
+
   for (const { candidate } of groupedArtists) {
+    await throwIfStopped(shouldStop);
     const tidalArtistId = await artistResolver(candidate);
 
     if (tidalArtistId === null) {
       skipped.push(candidate);
+      await progress.step("artists", `Skipped artist ${candidate.name}`);
       continue;
     }
 
-    resolvedArtistIds.add(tidalArtistId);
+    pendingArtistIds.push(tidalArtistId);
+    await progress.step("artists", `Matched artist ${candidate.name}`);
+
+    if (pendingArtistIds.length === TIDAL_COLLECTION_BATCH_SIZE) {
+      const batch = pendingArtistIds.splice(0, pendingArtistIds.length);
+      console.log("[artist transfer] flushing artist batch", {
+        artistIds: batch,
+        batchSize: batch.length,
+        countryCode,
+        tidalUserId,
+      });
+      await progress.plan(1, "artists", "Saving matched artists to your TIDAL collection");
+      const tidalResponse = await saveTidalArtists({
+        accessToken: tidalAccessToken,
+        artistIds: batch,
+        countryCode,
+        userId: tidalUserId,
+      });
+
+      transferredArtistIds.push(...batch);
+      await progress.step("artists", `Saved artist batch of ${batch.length}`, {
+        logMessage: `TIDAL artist save batch of ${batch.length}`,
+        logPayload: tidalResponse ?? null,
+      });
+    }
   }
 
-  const batches = chunkArray(Array.from(resolvedArtistIds), TIDAL_ALBUM_BATCH_SIZE);
-
-  for (const batch of batches) {
-    await saveTidalArtists({
+  if (pendingArtistIds.length > 0) {
+    const batch = pendingArtistIds.splice(0, pendingArtistIds.length);
+    console.log("[artist transfer] flushing final artist batch", {
+      artistIds: batch,
+      batchSize: batch.length,
+      countryCode,
+      tidalUserId,
+    });
+    await progress.plan(1, "artists", "Saving matched artists to your TIDAL collection");
+    const tidalResponse = await saveTidalArtists({
       accessToken: tidalAccessToken,
       artistIds: batch,
       countryCode,
@@ -261,6 +516,10 @@ export const transferArtists = async ({
     });
 
     transferredArtistIds.push(...batch);
+    await progress.step("artists", `Saved artist batch of ${batch.length}`, {
+      logMessage: `TIDAL artist save batch of ${batch.length}`,
+      logPayload: tidalResponse ?? null,
+    });
   }
 
   return {
@@ -275,64 +534,26 @@ export const transferPlaylists = async ({
   tidalAccessToken,
   countryCode,
   limit,
+  onProgress,
+  shouldStop,
   resolveTidalTrackId,
 }: TransferPlaylistsOptions): Promise<PlaylistTransferResult[]> => {
   const spotifyPlaylists = await getAllUserPlaylists(spotifyAccessToken, limit);
   const transfers: PlaylistTransferResult[] = [];
-  const trackResolver =
-    resolveTidalTrackId ??
-    ((track: TidalTrackCandidate) =>
-      resolveTidalTrackIdFromSpotifyTrack(track, tidalAccessToken, countryCode));
 
   for (const spotifyPlaylist of spotifyPlaylists) {
     try {
-      const tidalPlaylistInput = mapSpotifyPlaylistToTidalPlaylistInput(spotifyPlaylist);
-      const tidalResponse = await createTidalPlaylist({
-        accessToken: tidalAccessToken,
-        ...tidalPlaylistInput,
-      });
-      const spotifyPlaylistTracks = await getAllPlaylistTracks(
-        spotifyAccessToken,
-        spotifyPlaylist.id,
+      const transfer = await transferPlaylistTracks({
+        countryCode,
         limit,
-      );
-      const groupedTracks: SpotifyTrackGrouping[] = spotifyPlaylistTracks
-        .filter((playlistTrack) => playlistTrack.track !== null && !playlistTrack.is_local)
-        .map((playlistTrack) => ({
-          candidate: mapSpotifyTrackToTidalCandidate(playlistTrack.track as SpotifyTrack),
-          source: playlistTrack.track as SpotifyTrack,
-        }));
-      const skippedTracks: TidalTrackCandidate[] = [];
-      const resolvedTrackIds = new Set<string>();
-
-      for (const { candidate } of groupedTracks) {
-        const tidalTrackId = await trackResolver(candidate);
-
-        if (tidalTrackId === null) {
-          skippedTracks.push(candidate);
-          continue;
-        }
-
-        resolvedTrackIds.add(tidalTrackId);
-      }
-
-      const trackBatches = chunkArray(Array.from(resolvedTrackIds), TIDAL_PLAYLIST_TRACK_BATCH_SIZE);
-
-      for (const batch of trackBatches) {
-        await addTidalPlaylistTracks({
-          accessToken: tidalAccessToken,
-          countryCode,
-          playlistId: tidalResponse.data.id,
-          trackIds: batch,
-        });
-      }
-
-      transfers.push({
-        skippedTracks,
+        onProgress,
+        resolveTidalTrackId,
+        shouldStop,
+        spotifyAccessToken,
         spotifyPlaylist,
-        tidalPlaylist: tidalResponse.data,
-        transferredTrackIds: Array.from(resolvedTrackIds),
+        tidalAccessToken,
       });
+      transfers.push(transfer);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unknown playlist transfer error";
       throw new Error(`Failed to transfer playlist "${spotifyPlaylist.name}": ${message}`);
@@ -348,6 +569,8 @@ export const transferSelectedPlaylists = async ({
   tidalAccessToken,
   countryCode,
   limit,
+  onProgress,
+  shouldStop,
   resolveTidalTrackId,
 }: {
   spotifyPlaylists: SpotifyPlaylist[];
@@ -355,63 +578,25 @@ export const transferSelectedPlaylists = async ({
   tidalAccessToken: string;
   countryCode?: string;
   limit?: number;
+  onProgress?: TransferProgressReporter;
+  shouldStop?: TransferStopChecker;
   resolveTidalTrackId?: (track: TidalTrackCandidate) => Promise<string | null>;
 }): Promise<PlaylistTransferResult[]> => {
   const transfers: PlaylistTransferResult[] = [];
-  const trackResolver =
-    resolveTidalTrackId ??
-    ((track: TidalTrackCandidate) =>
-      resolveTidalTrackIdFromSpotifyTrack(track, tidalAccessToken, countryCode));
 
   for (const spotifyPlaylist of spotifyPlaylists) {
     try {
-      const tidalPlaylistInput = mapSpotifyPlaylistToTidalPlaylistInput(spotifyPlaylist);
-      const tidalResponse = await createTidalPlaylist({
-        accessToken: tidalAccessToken,
-        ...tidalPlaylistInput,
-      });
-      const spotifyPlaylistTracks = await getAllPlaylistTracks(
-        spotifyAccessToken,
-        spotifyPlaylist.id,
+      const transfer = await transferPlaylistTracks({
+        countryCode,
         limit,
-      );
-      const groupedTracks: SpotifyTrackGrouping[] = spotifyPlaylistTracks
-        .filter((playlistTrack) => playlistTrack.track !== null && !playlistTrack.is_local)
-        .map((playlistTrack) => ({
-          candidate: mapSpotifyTrackToTidalCandidate(playlistTrack.track as SpotifyTrack),
-          source: playlistTrack.track as SpotifyTrack,
-        }));
-      const skippedTracks: TidalTrackCandidate[] = [];
-      const resolvedTrackIds = new Set<string>();
-
-      for (const { candidate } of groupedTracks) {
-        const tidalTrackId = await trackResolver(candidate);
-
-        if (tidalTrackId === null) {
-          skippedTracks.push(candidate);
-          continue;
-        }
-
-        resolvedTrackIds.add(tidalTrackId);
-      }
-
-      const trackBatches = chunkArray(Array.from(resolvedTrackIds), TIDAL_PLAYLIST_TRACK_BATCH_SIZE);
-
-      for (const batch of trackBatches) {
-        await addTidalPlaylistTracks({
-          accessToken: tidalAccessToken,
-          countryCode,
-          playlistId: tidalResponse.data.id,
-          trackIds: batch,
-        });
-      }
-
-      transfers.push({
-        skippedTracks,
+        onProgress,
+        resolveTidalTrackId,
+        shouldStop,
+        spotifyAccessToken,
         spotifyPlaylist,
-        tidalPlaylist: tidalResponse.data,
-        transferredTrackIds: Array.from(resolvedTrackIds),
+        tidalAccessToken,
       });
+      transfers.push(transfer);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unknown playlist transfer error";
       throw new Error(`Failed to transfer playlist "${spotifyPlaylist.name}": ${message}`);
@@ -427,6 +612,8 @@ export const transferAlbums = async ({
   tidalUserId,
   countryCode,
   limit,
+  onProgress,
+  shouldStop,
   resolveTidalAlbumId,
 }: TransferAlbumsOptions): Promise<AlbumTransferResult> => {
   const spotifyAlbums = await getAllUserSavedAlbums(spotifyAccessToken, limit);
@@ -437,27 +624,50 @@ export const transferAlbums = async ({
 
   const transferredAlbumIds: string[] = [];
   const skipped: TidalAlbumCandidate[] = [];
-  const resolvedAlbumIds = new Set<string>();
+  const pendingAlbumIds: string[] = [];
+  const progress = createProgressTracker(onProgress);
   const albumResolver =
     resolveTidalAlbumId ??
     ((album: TidalAlbumCandidate) =>
       resolveTidalAlbumIdFromSpotifyAlbum(album, tidalAccessToken, countryCode));
 
+  await progress.plan(groupedAlbums.length, "albums", "Matching Spotify albums in TIDAL");
+
   for (const { candidate } of groupedAlbums) {
+    await throwIfStopped(shouldStop);
     const tidalAlbumId = await albumResolver(candidate);
 
     if (tidalAlbumId === null) {
       skipped.push(candidate);
+      await progress.step("albums", `Skipped album ${candidate.name}`);
       continue;
     }
 
-    resolvedAlbumIds.add(tidalAlbumId);
+    pendingAlbumIds.push(tidalAlbumId);
+    await progress.step("albums", `Matched album ${candidate.name}`);
+
+    if (pendingAlbumIds.length === TIDAL_COLLECTION_BATCH_SIZE) {
+      const batch = pendingAlbumIds.splice(0, pendingAlbumIds.length);
+      await progress.plan(1, "albums", "Saving matched albums to your TIDAL collection");
+      const tidalResponse = await saveTidalAlbums({
+        accessToken: tidalAccessToken,
+        albumIds: batch,
+        countryCode,
+        userId: tidalUserId,
+      });
+
+      transferredAlbumIds.push(...batch);
+      await progress.step("albums", `Saved album batch of ${batch.length}`, {
+        logMessage: `TIDAL album save batch of ${batch.length}`,
+        logPayload: tidalResponse ?? null,
+      });
+    }
   }
 
-  const batches = chunkArray(Array.from(resolvedAlbumIds), TIDAL_ALBUM_BATCH_SIZE);
-
-  for (const batch of batches) {
-    await saveTidalAlbums({
+  if (pendingAlbumIds.length > 0) {
+    const batch = pendingAlbumIds.splice(0, pendingAlbumIds.length);
+    await progress.plan(1, "albums", "Saving matched albums to your TIDAL collection");
+    const tidalResponse = await saveTidalAlbums({
       accessToken: tidalAccessToken,
       albumIds: batch,
       countryCode,
@@ -465,6 +675,10 @@ export const transferAlbums = async ({
     });
 
     transferredAlbumIds.push(...batch);
+    await progress.step("albums", `Saved album batch of ${batch.length}`, {
+      logMessage: `TIDAL album save batch of ${batch.length}`,
+      logPayload: tidalResponse ?? null,
+    });
   }
 
   return {
@@ -479,12 +693,16 @@ export const transferSelectedAlbums = async ({
   tidalAccessToken,
   tidalUserId,
   countryCode,
+  onProgress,
+  shouldStop,
   resolveTidalAlbumId,
 }: {
   spotifyAlbums: SpotifySavedAlbum[];
   tidalAccessToken: string;
   tidalUserId: string;
   countryCode?: string;
+  onProgress?: TransferProgressReporter;
+  shouldStop?: TransferStopChecker;
   resolveTidalAlbumId?: (album: TidalAlbumCandidate) => Promise<string | null>;
 }): Promise<AlbumTransferResult> => {
   const groupedAlbums: SpotifyAlbumGrouping[] = spotifyAlbums.map((savedAlbum) => ({
@@ -494,27 +712,50 @@ export const transferSelectedAlbums = async ({
 
   const transferredAlbumIds: string[] = [];
   const skipped: TidalAlbumCandidate[] = [];
-  const resolvedAlbumIds = new Set<string>();
+  const pendingAlbumIds: string[] = [];
+  const progress = createProgressTracker(onProgress);
   const albumResolver =
     resolveTidalAlbumId ??
     ((album: TidalAlbumCandidate) =>
       resolveTidalAlbumIdFromSpotifyAlbum(album, tidalAccessToken, countryCode));
 
+  await progress.plan(groupedAlbums.length, "albums", "Matching selected albums in TIDAL");
+
   for (const { candidate } of groupedAlbums) {
+    await throwIfStopped(shouldStop);
     const tidalAlbumId = await albumResolver(candidate);
 
     if (tidalAlbumId === null) {
       skipped.push(candidate);
+      await progress.step("albums", `Skipped album ${candidate.name}`);
       continue;
     }
 
-    resolvedAlbumIds.add(tidalAlbumId);
+    pendingAlbumIds.push(tidalAlbumId);
+    await progress.step("albums", `Matched album ${candidate.name}`);
+
+    if (pendingAlbumIds.length === TIDAL_COLLECTION_BATCH_SIZE) {
+      const batch = pendingAlbumIds.splice(0, pendingAlbumIds.length);
+      await progress.plan(1, "albums", "Saving matched albums to your TIDAL collection");
+      const tidalResponse = await saveTidalAlbums({
+        accessToken: tidalAccessToken,
+        albumIds: batch,
+        countryCode,
+        userId: tidalUserId,
+      });
+
+      transferredAlbumIds.push(...batch);
+      await progress.step("albums", `Saved album batch of ${batch.length}`, {
+        logMessage: `TIDAL album save batch of ${batch.length}`,
+        logPayload: tidalResponse ?? null,
+      });
+    }
   }
 
-  const batches = chunkArray(Array.from(resolvedAlbumIds), TIDAL_ALBUM_BATCH_SIZE);
-
-  for (const batch of batches) {
-    await saveTidalAlbums({
+  if (pendingAlbumIds.length > 0) {
+    const batch = pendingAlbumIds.splice(0, pendingAlbumIds.length);
+    await progress.plan(1, "albums", "Saving matched albums to your TIDAL collection");
+    const tidalResponse = await saveTidalAlbums({
       accessToken: tidalAccessToken,
       albumIds: batch,
       countryCode,
@@ -522,6 +763,10 @@ export const transferSelectedAlbums = async ({
     });
 
     transferredAlbumIds.push(...batch);
+    await progress.step("albums", `Saved album batch of ${batch.length}`, {
+      logMessage: `TIDAL album save batch of ${batch.length}`,
+      logPayload: tidalResponse ?? null,
+    });
   }
 
   return {
@@ -536,12 +781,16 @@ export const transferSelectedArtists = async ({
   tidalAccessToken,
   tidalUserId,
   countryCode,
+  onProgress,
+  shouldStop,
   resolveTidalArtistId,
 }: {
   spotifyArtists: SpotifyArtist[];
   tidalAccessToken: string;
   tidalUserId: string;
   countryCode?: string;
+  onProgress?: TransferProgressReporter;
+  shouldStop?: TransferStopChecker;
   resolveTidalArtistId?: (artist: TidalArtistCandidate) => Promise<string | null>;
 }): Promise<ArtistTransferResult> => {
   const groupedArtists: SpotifyArtistGrouping[] = spotifyArtists.map((artist) => ({
@@ -550,27 +799,73 @@ export const transferSelectedArtists = async ({
   }));
   const transferredArtistIds: string[] = [];
   const skipped: TidalArtistCandidate[] = [];
-  const resolvedArtistIds = new Set<string>();
+  const pendingArtistIds: string[] = [];
+  const progress = createProgressTracker(onProgress);
   const artistResolver =
     resolveTidalArtistId ??
     ((artist: TidalArtistCandidate) =>
       resolveTidalArtistIdFromSpotifyArtist(artist, tidalAccessToken, countryCode));
 
+  console.log("[artist transfer] starting selected artist transfer", {
+    countryCode,
+    selectedArtists: groupedArtists.map(({ candidate }) => ({
+      name: candidate.name,
+      spotifyArtistId: candidate.spotifyArtistId,
+      spotifyUri: candidate.spotifyUri,
+    })),
+    spotifyArtistCount: groupedArtists.length,
+    tidalUserId,
+  });
+
+  await progress.plan(groupedArtists.length, "artists", "Matching selected artists in TIDAL");
+
   for (const { candidate } of groupedArtists) {
+    await throwIfStopped(shouldStop);
     const tidalArtistId = await artistResolver(candidate);
 
     if (tidalArtistId === null) {
       skipped.push(candidate);
+      await progress.step("artists", `Skipped artist ${candidate.name}`);
       continue;
     }
 
-    resolvedArtistIds.add(tidalArtistId);
+    pendingArtistIds.push(tidalArtistId);
+    await progress.step("artists", `Matched artist ${candidate.name}`);
+
+    if (pendingArtistIds.length === TIDAL_COLLECTION_BATCH_SIZE) {
+      const batch = pendingArtistIds.splice(0, pendingArtistIds.length);
+      console.log("[artist transfer] flushing selected artist batch", {
+        artistIds: batch,
+        batchSize: batch.length,
+        countryCode,
+        tidalUserId,
+      });
+      await progress.plan(1, "artists", "Saving matched artists to your TIDAL collection");
+      const tidalResponse = await saveTidalArtists({
+        accessToken: tidalAccessToken,
+        artistIds: batch,
+        countryCode,
+        userId: tidalUserId,
+      });
+
+      transferredArtistIds.push(...batch);
+      await progress.step("artists", `Saved artist batch of ${batch.length}`, {
+        logMessage: `TIDAL artist save batch of ${batch.length}`,
+        logPayload: tidalResponse ?? null,
+      });
+    }
   }
 
-  const batches = chunkArray(Array.from(resolvedArtistIds), TIDAL_ALBUM_BATCH_SIZE);
-
-  for (const batch of batches) {
-    await saveTidalArtists({
+  if (pendingArtistIds.length > 0) {
+    const batch = pendingArtistIds.splice(0, pendingArtistIds.length);
+    console.log("[artist transfer] flushing final selected artist batch", {
+      artistIds: batch,
+      batchSize: batch.length,
+      countryCode,
+      tidalUserId,
+    });
+    await progress.plan(1, "artists", "Saving matched artists to your TIDAL collection");
+    const tidalResponse = await saveTidalArtists({
       accessToken: tidalAccessToken,
       artistIds: batch,
       countryCode,
@@ -578,6 +873,10 @@ export const transferSelectedArtists = async ({
     });
 
     transferredArtistIds.push(...batch);
+    await progress.step("artists", `Saved artist batch of ${batch.length}`, {
+      logMessage: `TIDAL artist save batch of ${batch.length}`,
+      logPayload: tidalResponse ?? null,
+    });
   }
 
   return {

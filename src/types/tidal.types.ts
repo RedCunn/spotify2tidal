@@ -20,6 +20,15 @@ export interface TidalArtistSearchOptions extends TidalRequestOptions {
   include?: string;
 }
 
+export type TidalCollectionRelationship = "albums" | "artists" | "playlists";
+
+export interface TidalCollectionRelationshipOptions extends TidalRequestOptions {
+  cursor?: string;
+  include?: string;
+  relationship: TidalCollectionRelationship;
+  userId: string;
+}
+
 export interface TidalResourceIdentifier {
   id: string;
   type: string;

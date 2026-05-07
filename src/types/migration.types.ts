@@ -38,6 +38,8 @@ export interface TransferPlaylistsOptions {
   tidalAccessToken: string;
   countryCode?: string;
   limit?: number;
+  onProgress?: TransferProgressReporter;
+  shouldStop?: TransferStopChecker;
   resolveTidalTrackId?: (track: TidalTrackCandidate) => Promise<string | null>;
 }
 
@@ -47,8 +49,25 @@ export interface TransferAlbumsOptions {
   tidalUserId: string;
   countryCode?: string;
   limit?: number;
+  onProgress?: TransferProgressReporter;
+  shouldStop?: TransferStopChecker;
   resolveTidalAlbumId?: (album: TidalAlbumCandidate) => Promise<string | null>;
 }
+
+export interface TransferProgressUpdate {
+  completedSteps: number;
+  detail: string;
+  logMessage?: string;
+  logPayload?: unknown;
+  phase: string;
+  totalSteps: number;
+}
+
+export type TransferProgressReporter = (
+  update: TransferProgressUpdate,
+) => void | Promise<void>;
+
+export type TransferStopChecker = () => boolean | Promise<boolean>;
 
 export interface PlaylistTransferResult {
   spotifyPlaylist: SpotifyPlaylist;

@@ -5,6 +5,7 @@ import {
   TidalAlbumSearchOptions,
   TidalArtist,
   TidalArtistSearchOptions,
+  TidalCollectionRelationshipOptions,
   TidalCreatePlaylistOptions,
   TidalJsonApiListResponse,
   TidalJsonApiResponse,
@@ -27,6 +28,20 @@ const createTidalUrl = (path: string, query: Record<string, string | undefined>)
     if (value !== undefined) {
       url.searchParams.set(key, value);
     }
+  }
+
+  return url.toString();
+};
+
+const createNextTidalUrl = (nextUrl: string): string => {
+  const url = nextUrl.startsWith("http://") || nextUrl.startsWith("https://")
+    ? new URL(nextUrl)
+    : nextUrl.startsWith("/")
+      ? new URL(`${TIDAL_API_BASE_URL}${nextUrl}`)
+      : new URL(nextUrl, `${TIDAL_API_BASE_URL}/`);
+
+  if (url.origin === new URL(TIDAL_API_BASE_URL).origin && !url.pathname.startsWith("/v2/")) {
+    url.pathname = `/v2${url.pathname}`;
   }
 
   return url.toString();
@@ -64,12 +79,31 @@ const getRetryDelayMs = (response: Response, attempt: number): number => {
   return TIDAL_RETRY_BASE_DELAY_MS * 2 ** attempt;
 };
 
+const summarizeRequestBody = (body: RequestInit["body"]): unknown => {
+  if (typeof body !== "string") {
+    return body ?? null;
+  }
+
+  try {
+    return JSON.parse(body) as unknown;
+  } catch {
+    return body;
+  }
+};
+
 const tidalRequest = async <TResponse>(
   url: string,
   accessToken: string,
   options: RequestInit,
 ): Promise<TResponse> => {
   for (let attempt = 0; attempt <= TIDAL_MAX_RETRIES; attempt += 1) {
+    console.log("[TIDAL API] request", {
+      attempt: attempt + 1,
+      body: summarizeRequestBody(options.body),
+      method: options.method ?? "GET",
+      url,
+    });
+
     const response = await fetch(url, {
       ...options,
       headers: {
@@ -78,6 +112,14 @@ const tidalRequest = async <TResponse>(
         "Content-Type": TIDAL_CONTENT_TYPE,
         ...(options.headers ?? {}),
       },
+    });
+
+    console.log("[TIDAL API] response", {
+      attempt: attempt + 1,
+      method: options.method ?? "GET",
+      status: response.status,
+      statusText: response.statusText,
+      url,
     });
 
     if (response.ok) {
@@ -89,11 +131,25 @@ const tidalRequest = async <TResponse>(
     }
 
     if (response.status === 429 && attempt < TIDAL_MAX_RETRIES) {
-      await sleep(getRetryDelayMs(response, attempt));
+      const retryDelayMs = getRetryDelayMs(response, attempt);
+      console.log("[TIDAL API] rate limited, retrying", {
+        attempt: attempt + 1,
+        retryDelayMs,
+        url,
+      });
+      await sleep(retryDelayMs);
       continue;
     }
 
     const details = await parseResponseBody(response);
+    console.error("[TIDAL API] error", {
+      body: summarizeRequestBody(options.body),
+      details,
+      method: options.method ?? "GET",
+      status: response.status,
+      statusText: response.statusText,
+      url,
+    });
 
     throw new TidalApiError(
       `TIDAL API request failed with status ${response.status}`,
@@ -177,6 +233,12 @@ export const searchTidalArtists = async ({
   query,
   include = "artists",
 }: TidalArtistSearchOptions): Promise<TidalJsonApiListResponse<TidalArtist>> => {
+  console.log("[TIDAL artists] searching", {
+    countryCode,
+    include,
+    query,
+  });
+
   return tidalRequest<TidalJsonApiListResponse<TidalArtist>>(
     createTidalUrl(`/searchResults/${encodeURIComponent(query)}/relationships/artists`, {
       countryCode,
@@ -212,6 +274,61 @@ export const addTidalPlaylistTracks = async ({
   );
 };
 
+export const getTidalCollectionRelationship = async <TResource>({
+  accessToken,
+  countryCode,
+  cursor,
+  include,
+  relationship,
+  userId,
+}: TidalCollectionRelationshipOptions): Promise<TidalJsonApiListResponse<TResource>> => {
+  return tidalRequest<TidalJsonApiListResponse<TResource>>(
+    createTidalUrl(`/userCollections/${userId}/relationships/${relationship}`, {
+      countryCode,
+      cursor,
+      include,
+    }),
+    accessToken,
+    {
+      method: "GET",
+    },
+  );
+};
+
+export const getAllTidalCollectionRelationship = async <TResource>({
+  accessToken,
+  countryCode,
+  include,
+  relationship,
+  userId,
+}: Omit<TidalCollectionRelationshipOptions, "cursor">): Promise<TidalJsonApiListResponse<TResource>> => {
+  const data: TResource[] = [];
+  const included: unknown[] = [];
+  let nextUrl: string | undefined = createTidalUrl(`/userCollections/${userId}/relationships/${relationship}`, {
+    countryCode,
+    include,
+  });
+
+  while (nextUrl !== undefined) {
+    const page: TidalJsonApiListResponse<TResource> = await tidalRequest<TidalJsonApiListResponse<TResource>>(nextUrl, accessToken, {
+      method: "GET",
+    });
+
+    data.push(...page.data);
+
+    if (page.included) {
+      included.push(...page.included);
+    }
+
+    nextUrl = page.links?.next ? createNextTidalUrl(page.links.next) : undefined;
+  }
+
+  return {
+    data,
+    included,
+  };
+};
+
 export const saveTidalAlbums = async ({
   accessToken,
   userId,
@@ -241,6 +358,13 @@ export const saveTidalArtists = async ({
   artistIds,
   countryCode,
 }: TidalSaveArtistsOptions): Promise<TidalJsonApiListResponse<TidalArtist> | void> => {
+  console.log("[TIDAL artists] saving batch", {
+    artistIds,
+    batchSize: artistIds.length,
+    countryCode,
+    userId,
+  });
+
   return tidalRequest<TidalJsonApiListResponse<TidalArtist> | void>(
     createTidalUrl(`/userCollections/${userId}/relationships/artists`, {
       countryCode,

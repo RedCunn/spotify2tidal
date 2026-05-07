@@ -128,6 +128,21 @@ export const getAllUserPlaylists = async (
   return playlists;
 };
 
+export async function* iterateUserPlaylists(
+  accessToken: string,
+  limit = DEFAULT_PAGE_LIMIT,
+): AsyncGenerator<SpotifyPlaylist[], void, void> {
+  let offset = 0;
+  let hasNextPage = true;
+
+  while (hasNextPage) {
+    const page = await getUserPlaylists({ accessToken, limit, offset });
+    yield page.items;
+    offset += page.items.length;
+    hasNextPage = page.next !== null;
+  }
+}
+
 export const getAllUserSavedAlbums = async (
   accessToken: string,
   limit = DEFAULT_PAGE_LIMIT,
@@ -145,6 +160,21 @@ export const getAllUserSavedAlbums = async (
 
   return albums;
 };
+
+export async function* iterateUserSavedAlbums(
+  accessToken: string,
+  limit = DEFAULT_PAGE_LIMIT,
+): AsyncGenerator<SpotifySavedAlbum[], void, void> {
+  let offset = 0;
+  let hasNextPage = true;
+
+  while (hasNextPage) {
+    const page = await getUserSavedAlbums({ accessToken, limit, offset });
+    yield page.items;
+    offset += page.items.length;
+    hasNextPage = page.next !== null;
+  }
+}
 
 export const getAllPlaylistTracks = async (
   accessToken: string,
@@ -164,6 +194,22 @@ export const getAllPlaylistTracks = async (
 
   return tracks;
 };
+
+export async function* iteratePlaylistTracks(
+  accessToken: string,
+  playlistId: string,
+  limit = DEFAULT_PAGE_LIMIT,
+): AsyncGenerator<SpotifyPlaylistTrack[], void, void> {
+  let offset = 0;
+  let hasNextPage = true;
+
+  while (hasNextPage) {
+    const page = await getPlaylistTracks({ accessToken, limit, offset, playlistId });
+    yield page.items;
+    offset += page.items.length;
+    hasNextPage = page.next !== null;
+  }
+}
 
 export const getAllAlbumTracks = async (
   accessToken: string,
@@ -201,3 +247,18 @@ export const getAllFollowedArtists = async (
 
   return artists;
 };
+
+export async function* iterateFollowedArtists(
+  accessToken: string,
+  limit = DEFAULT_PAGE_LIMIT,
+): AsyncGenerator<SpotifyArtist[], void, void> {
+  let after: string | undefined;
+  let hasNextPage = true;
+
+  while (hasNextPage) {
+    const page = await getFollowedArtists({ accessToken, after, limit });
+    yield page.artists.items;
+    after = page.artists.cursors.after ?? undefined;
+    hasNextPage = page.artists.next !== null && after !== undefined;
+  }
+}

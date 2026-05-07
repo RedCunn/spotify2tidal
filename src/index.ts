@@ -10,10 +10,18 @@ import {
   getAllUserSavedAlbums,
 } from "./helpers/spotify.helper";
 import {
+  getCachedSpotifyTransferItems,
+  getTransferCacheStatus,
+  getUntransferredSpotifyItems,
+  markSpotifyTransferItemsTransferred,
+  upsertSpotifyTransferItems,
+} from "./helpers/transfer-cache.helper";
+import {
   transferSelectedAlbums,
   transferSelectedArtists,
   transferSelectedPlaylists,
 } from "./migration.manager";
+import { SpotifyPlaylist, SpotifySavedAlbum, SpotifyArtist } from "./types/spotify.types";
 
 interface EnvConfig {
   SPOTIFY_CLIENT_ID?: string;
@@ -46,9 +54,20 @@ interface TransferRequestBody {
   type?: "albums" | "artists" | "playlists";
 }
 
+type TransferType = "albums" | "artists" | "playlists";
+
 interface TidalProfileResponse {
   countryCode?: string;
   userId: number | string;
+}
+
+interface TidalOpenApiUserResponse {
+  data?: {
+    id?: number | string;
+    attributes?: {
+      countryCode?: string;
+    };
+  };
 }
 
 interface TidalJwtPayload {
@@ -57,13 +76,90 @@ interface TidalJwtPayload {
   userId?: string | number;
 }
 
+interface TransferJobLogEntry {
+  detail: string;
+  message: string;
+  payload?: unknown;
+  timestamp: string;
+}
+
+interface TransferJobProgress {
+  completedSteps: number;
+  detail: string;
+  percent: number;
+  phase: string;
+  totalSteps: number;
+}
+
+interface TransferJobSnapshot {
+  createdAt: string;
+  error?: string;
+  id: string;
+  logs: TransferJobLogEntry[];
+  progress: TransferJobProgress;
+  result?: unknown;
+  status: "queued" | "running" | "cancelling" | "cancelled" | "completed" | "failed";
+  type: "albums" | "artists" | "playlists";
+  updatedAt: string;
+}
+
+const getSpotifyTransferItemId = (item: SpotifyPlaylist | SpotifySavedAlbum | SpotifyArtist): string => {
+  if ("album" in item) {
+    return item.album.id;
+  }
+
+  return item.id;
+};
+
+const upsertSpotifyTransferCache = (
+  type: TransferType,
+  items: SpotifyPlaylist[] | SpotifySavedAlbum[] | SpotifyArtist[],
+): void => {
+  upsertSpotifyTransferItems(type, items, getSpotifyTransferItemId);
+};
+
+const loadAllSpotifyCollections = async (spotifyAccessToken: string): Promise<{
+  albums: SpotifySavedAlbum[];
+  artists: SpotifyArtist[];
+  playlists: SpotifyPlaylist[];
+}> => {
+  const [playlists, albums, artists] = await Promise.all([
+    getAllUserPlaylists(spotifyAccessToken),
+    getAllUserSavedAlbums(spotifyAccessToken),
+    getAllFollowedArtists(spotifyAccessToken),
+  ]);
+
+  upsertSpotifyTransferCache("playlists", playlists);
+  upsertSpotifyTransferCache("albums", albums);
+  upsertSpotifyTransferCache("artists", artists);
+
+  return {
+    albums,
+    artists,
+    playlists,
+  };
+};
+
+const getCachedSpotifyCollections = (): {
+  albums: SpotifySavedAlbum[];
+  artists: SpotifyArtist[];
+  playlists: SpotifyPlaylist[];
+} => {
+  return {
+    albums: getCachedSpotifyTransferItems<SpotifySavedAlbum>("albums"),
+    artists: getCachedSpotifyTransferItems<SpotifyArtist>("artists"),
+    playlists: getCachedSpotifyTransferItems<SpotifyPlaylist>("playlists"),
+  };
+};
+
 const PUBLIC_DIR = resolve(process.cwd(), "public");
 const ENV_PATH = resolve(process.cwd(), ".env");
 const SPOTIFY_SCOPES = ["playlist-read-private", "user-library-read", "user-follow-read"];
-const TIDAL_SCOPES = ["collection.write", "playlists.write", "search.read", "user.read"];
+const TIDAL_SCOPES = ["collection.read", "collection.write", "playlists.write", "search.read", "user.read"];
 const spotifySessions = new Map<string, OAuthSessionData>();
 const tidalSessions = new Map<string, TidalSessionData>();
 const tidalPendingAuth = new Map<string, PendingPkceState>();
+const transferJobs = new Map<string, TransferJobSnapshot>();
 
 const MIME_TYPES: Record<string, string> = {
   ".css": "text/css; charset=utf-8",
@@ -216,6 +312,52 @@ const sendIndexHtml = (response: ServerResponse): void => {
   serveFile(response, resolve(PUBLIC_DIR, "index.html"));
 };
 
+const toTransferPercent = (completedSteps: number, totalSteps: number): number => {
+  if (totalSteps <= 0) {
+    return 0;
+  }
+
+  return Math.max(0, Math.min(100, Math.round((completedSteps / totalSteps) * 100)));
+};
+
+const createTransferJob = (type: "albums" | "artists" | "playlists"): TransferJobSnapshot => {
+  const timestamp = new Date().toISOString();
+
+  return {
+    createdAt: timestamp,
+    id: randomUUID(),
+    logs: [],
+    progress: {
+      completedSteps: 0,
+      detail: "Queued",
+      percent: 0,
+      phase: type,
+      totalSteps: 0,
+    },
+    status: "queued",
+    type,
+    updatedAt: timestamp,
+  };
+};
+
+const updateTransferJob = (
+  jobId: string,
+  updater: (job: TransferJobSnapshot) => TransferJobSnapshot,
+): void => {
+  const currentJob = transferJobs.get(jobId);
+
+  if (!currentJob) {
+    return;
+  }
+
+  transferJobs.set(jobId, updater(currentJob));
+};
+
+const isTransferJobStopping = (jobId: string): boolean => {
+  const transferJob = transferJobs.get(jobId);
+  return transferJob?.status === "cancelling" || transferJob?.status === "cancelled";
+};
+
 const exchangeSpotifyCode = async (code: string): Promise<OAuthSessionData> => {
   if (!env.SPOTIFY_CLIENT_ID || !env.SPOTIFY_CLIENT_SECRET || !env.SPOTIFY_REDIRECT_URI) {
     throw new Error("Spotify OAuth credentials are missing in .env");
@@ -333,25 +475,68 @@ const decodeJwtPayload = (token: string): TidalJwtPayload | null => {
 };
 
 const fetchTidalProfile = async (accessToken: string): Promise<TidalProfileResponse> => {
-  const profileEndpoints = [
-    "https://login.tidal.com/oauth2/me",
-    "https://auth.tidal.com/v1/oauth2/me",
+  const profileEndpoints: Array<{
+    endpoint: string;
+    kind: "legacy" | "openapi";
+  }> = [
+    {
+      endpoint: "https://openapi.tidal.com/v2/users/me",
+      kind: "openapi",
+    },
+    {
+      endpoint: "https://login.tidal.com/oauth2/me",
+      kind: "legacy",
+    },
+    {
+      endpoint: "https://auth.tidal.com/v1/oauth2/me",
+      kind: "legacy",
+    },
   ];
 
   let lastErrorMessage = "TIDAL profile request failed";
   const jwtPayload = decodeJwtPayload(accessToken);
   const derivedUserId = jwtPayload?.userId ?? jwtPayload?.sub;
+  console.log("[TIDAL auth] decoded token profile hints", {
+    countryCode: jwtPayload?.countryCode,
+    hasDerivedUserId: derivedUserId !== undefined,
+    userId: derivedUserId,
+  });
 
-  for (const endpoint of profileEndpoints) {
+  for (const { endpoint, kind } of profileEndpoints) {
+    console.log("[TIDAL auth] fetching profile", { endpoint, kind });
     const response = await fetch(endpoint, {
       headers: {
-        Accept: "application/json",
+        Accept: kind === "openapi" ? "application/vnd.api+json" : "application/json",
         Authorization: `Bearer ${accessToken}`,
       },
     });
 
     if (response.ok) {
-      return (await response.json()) as TidalProfileResponse;
+      const rawProfile = (await response.json()) as TidalProfileResponse | TidalOpenApiUserResponse;
+      const profile =
+        kind === "openapi"
+          ? {
+              countryCode: (rawProfile as TidalOpenApiUserResponse).data?.attributes?.countryCode,
+              userId: (rawProfile as TidalOpenApiUserResponse).data?.id ?? "",
+            }
+          : (rawProfile as TidalProfileResponse);
+
+      if (profile.userId === "") {
+        console.warn("[TIDAL auth] profile response did not include user id", {
+          endpoint,
+          kind,
+          rawProfile,
+        });
+        continue;
+      }
+
+      console.log("[TIDAL auth] profile response", {
+        countryCode: profile.countryCode,
+        endpoint,
+        kind,
+        userId: profile.userId,
+      });
+      return profile;
     }
 
     let details = "";
@@ -366,8 +551,18 @@ const fetchTidalProfile = async (accessToken: string): Promise<TidalProfileRespo
       details.trim().length > 0
         ? `TIDAL profile request failed with status ${response.status}: ${details}`
         : `TIDAL profile request failed with status ${response.status}`;
+    console.warn("[TIDAL auth] profile request failed", {
+      details,
+      endpoint,
+      kind,
+      status: response.status,
+    });
 
     if (response.status === 403 && derivedUserId) {
+      console.log("[TIDAL auth] falling back to JWT user id after 403", {
+        countryCode: jwtPayload?.countryCode,
+        userId: derivedUserId,
+      });
       return {
         countryCode: jwtPayload?.countryCode,
         userId: derivedUserId,
@@ -376,6 +571,10 @@ const fetchTidalProfile = async (accessToken: string): Promise<TidalProfileRespo
   }
 
   if (derivedUserId) {
+    console.log("[TIDAL auth] falling back to JWT user id", {
+      countryCode: jwtPayload?.countryCode ?? env.TIDAL_COUNTRY_CODE,
+      userId: derivedUserId,
+    });
     return {
       countryCode: jwtPayload?.countryCode ?? env.TIDAL_COUNTRY_CODE,
       userId: derivedUserId,
@@ -383,12 +582,19 @@ const fetchTidalProfile = async (accessToken: string): Promise<TidalProfileRespo
   }
 
   if (env.TIDAL_USER_ID) {
+    console.log("[TIDAL auth] falling back to env TIDAL_USER_ID", {
+      countryCode: env.TIDAL_COUNTRY_CODE,
+      userId: env.TIDAL_USER_ID,
+    });
     return {
       countryCode: env.TIDAL_COUNTRY_CODE,
       userId: env.TIDAL_USER_ID,
     };
   }
 
+  console.warn("[TIDAL auth] no TIDAL user id found, falling back to 'me'", {
+    lastErrorMessage,
+  });
   return {
     countryCode: env.TIDAL_COUNTRY_CODE,
     userId: "me",
@@ -431,10 +637,14 @@ const exchangeTidalCode = async (code: string, codeVerifier: string): Promise<Ti
   }
 
   const profile = await fetchTidalProfile(tokenResponse.access_token);
+  console.log("[TIDAL auth] session created", {
+    countryCode: profile.countryCode ?? env.TIDAL_COUNTRY_CODE,
+    userId: profile.userId,
+  });
 
   return {
     accessToken: tokenResponse.access_token,
-    countryCode: profile.countryCode,
+    countryCode: profile.countryCode ?? env.TIDAL_COUNTRY_CODE,
     expiresAt: Date.now() + tokenResponse.expires_in * 1000 - 60_000,
     refreshToken: tokenResponse.refresh_token,
     userId: String(profile.userId),
@@ -620,6 +830,308 @@ const handleTidalCallback = async (requestUrl: URL, response: ServerResponse): P
   response.end();
 };
 
+const runTransferJob = async ({
+  countryCode,
+  jobId,
+  spotifyAccessToken,
+  tidalAccessToken,
+  tidalUserId,
+  type,
+  itemIds,
+}: {
+  countryCode?: string;
+  jobId: string;
+  spotifyAccessToken: string;
+  tidalAccessToken: string;
+  tidalUserId: string;
+  type: "albums" | "artists" | "playlists";
+  itemIds: string[];
+}): Promise<void> => {
+  updateTransferJob(jobId, (job) => ({
+    ...job,
+    progress: {
+      ...job.progress,
+      detail: "Starting transfer",
+      phase: type,
+    },
+    status: "running",
+    updatedAt: new Date().toISOString(),
+  }));
+
+  const shouldStop = (): boolean => isTransferJobStopping(jobId);
+  console.log("[transfer job] starting", {
+    countryCode,
+    itemCount: itemIds.length,
+    jobId,
+    tidalUserId,
+    type,
+  });
+
+  const onProgress = async ({
+    completedSteps,
+    detail,
+    logMessage,
+    logPayload,
+    phase,
+    totalSteps,
+  }: {
+    completedSteps: number;
+    detail: string;
+    logMessage?: string;
+    logPayload?: unknown;
+    phase: string;
+    totalSteps: number;
+  }): Promise<void> => {
+    updateTransferJob(jobId, (job) => {
+      const nextLogs = logMessage
+        ? [
+            ...job.logs,
+            {
+              detail,
+              message: logMessage,
+              payload: logPayload,
+              timestamp: new Date().toISOString(),
+            },
+          ].slice(-200)
+        : job.logs;
+
+      return {
+        ...job,
+        logs: nextLogs,
+        progress: {
+          completedSteps,
+          detail,
+          percent: toTransferPercent(completedSteps, totalSteps),
+          phase,
+          totalSteps,
+        },
+        status: job.status === "cancelling" ? "cancelling" : "running",
+        updatedAt: new Date().toISOString(),
+      };
+    });
+  };
+
+  try {
+    if (type === "playlists") {
+      const spotifyPlaylists = await getAllUserPlaylists(spotifyAccessToken);
+      const selectedPlaylists = spotifyPlaylists.filter((playlist) => itemIds.includes(playlist.id));
+      const result = await transferSelectedPlaylists({
+        countryCode,
+        onProgress,
+        spotifyAccessToken,
+        spotifyPlaylists: selectedPlaylists,
+        shouldStop,
+        tidalAccessToken,
+      });
+      markSpotifyTransferItemsTransferred(
+        "playlists",
+        result.map((playlistResult) => playlistResult.spotifyPlaylist.id),
+      );
+
+      if (shouldStop()) {
+        updateTransferJob(jobId, (job) => ({
+          ...job,
+          progress: {
+            ...job.progress,
+            detail: "Transfer stopped",
+          },
+          status: "cancelled",
+          updatedAt: new Date().toISOString(),
+        }));
+        return;
+      }
+
+      updateTransferJob(jobId, (job) => ({
+        ...job,
+        progress: {
+          ...job.progress,
+          detail: "Playlist transfer completed",
+          percent: 100,
+        },
+        result,
+        status: "completed",
+        updatedAt: new Date().toISOString(),
+      }));
+      return;
+    }
+
+    if (type === "albums") {
+      const spotifyAlbums = await getAllUserSavedAlbums(spotifyAccessToken);
+      const selectedAlbums = spotifyAlbums.filter((savedAlbum) => itemIds.includes(savedAlbum.album.id));
+      const result = await transferSelectedAlbums({
+        countryCode,
+        onProgress,
+        spotifyAlbums: selectedAlbums,
+        shouldStop,
+        tidalAccessToken,
+        tidalUserId,
+      });
+      const skippedAlbumIds = new Set(result.skipped.map((album) => album.spotifyAlbumId));
+      markSpotifyTransferItemsTransferred(
+        "albums",
+        result.requested
+          .filter((album) => !skippedAlbumIds.has(album.spotifyAlbumId))
+          .map((album) => album.spotifyAlbumId),
+      );
+
+      if (shouldStop()) {
+        updateTransferJob(jobId, (job) => ({
+          ...job,
+          progress: {
+            ...job.progress,
+            detail: "Transfer stopped",
+          },
+          status: "cancelled",
+          updatedAt: new Date().toISOString(),
+        }));
+        return;
+      }
+
+      updateTransferJob(jobId, (job) => ({
+        ...job,
+        progress: {
+          ...job.progress,
+          detail: "Album transfer completed",
+          percent: 100,
+        },
+        result,
+        status: "completed",
+        updatedAt: new Date().toISOString(),
+      }));
+      return;
+    }
+
+    console.log("[transfer job] selected artist ids requested", {
+      itemIds,
+      jobId,
+    });
+    const spotifyArtists = await getAllFollowedArtists(spotifyAccessToken);
+    const selectedArtists = spotifyArtists.filter((artist) => itemIds.includes(artist.id));
+    console.log("[transfer job] selected artists resolved from Spotify", {
+      requestedItemCount: itemIds.length,
+      resolvedArtists: selectedArtists.map((artist) => ({
+        id: artist.id,
+        name: artist.name,
+        uri: artist.uri,
+      })),
+      resolvedCount: selectedArtists.length,
+    });
+    const result = await transferSelectedArtists({
+      countryCode,
+      onProgress,
+      spotifyArtists: selectedArtists,
+      shouldStop,
+      tidalAccessToken,
+      tidalUserId,
+    });
+    const skippedArtistIds = new Set(result.skipped.map((artist) => artist.spotifyArtistId));
+    markSpotifyTransferItemsTransferred(
+      "artists",
+      result.requested
+        .filter((artist) => !skippedArtistIds.has(artist.spotifyArtistId))
+        .map((artist) => artist.spotifyArtistId),
+    );
+
+    if (shouldStop()) {
+      updateTransferJob(jobId, (job) => ({
+        ...job,
+        progress: {
+          ...job.progress,
+          detail: "Transfer stopped",
+        },
+        status: "cancelled",
+        updatedAt: new Date().toISOString(),
+      }));
+      return;
+    }
+
+    updateTransferJob(jobId, (job) => ({
+      ...job,
+      progress: {
+        ...job.progress,
+        detail: "Artist transfer completed",
+        percent: 100,
+      },
+      result,
+      status: "completed",
+      updatedAt: new Date().toISOString(),
+    }));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unable to transfer selection";
+    console.error("[transfer job] failed", {
+      error,
+      jobId,
+      message,
+      type,
+    });
+
+    if (message === "Transfer stopped by user") {
+      updateTransferJob(jobId, (job) => ({
+        ...job,
+        progress: {
+          ...job.progress,
+          detail: "Transfer stopped",
+        },
+        status: "cancelled",
+        updatedAt: new Date().toISOString(),
+      }));
+      return;
+    }
+
+    updateTransferJob(jobId, (job) => ({
+      ...job,
+      error: message,
+      progress: {
+        ...job.progress,
+        detail: message,
+      },
+      status: "failed",
+      updatedAt: new Date().toISOString(),
+    }));
+  }
+};
+
+const getCachedUntransferredSpotifyItems = async ({
+  type,
+}: {
+  type: TransferType;
+}): Promise<SpotifyPlaylist[] | SpotifySavedAlbum[] | SpotifyArtist[]> => {
+  if (type === "playlists") {
+    return getUntransferredSpotifyItems<SpotifyPlaylist>("playlists");
+  }
+
+  if (type === "albums") {
+    return getUntransferredSpotifyItems<SpotifySavedAlbum>("albums");
+  }
+
+  return getUntransferredSpotifyItems<SpotifyArtist>("artists");
+};
+
+const handleMissingTransferItemsRequest = async (
+  request: IncomingMessage,
+  response: ServerResponse,
+  requestUrl: URL,
+): Promise<void> => {
+  const spotifyAccessToken = await getAuthorizedSpotifyAccessToken(request, response);
+  const type = requestUrl.searchParams.get("type");
+
+  if (!spotifyAccessToken) {
+    sendJson(response, 401, { error: "spotify_not_authenticated" });
+    return;
+  }
+
+  if (type !== "playlists" && type !== "albums" && type !== "artists") {
+    sendJson(response, 400, { error: "unsupported_transfer_type" });
+    return;
+  }
+
+  const items = await getCachedUntransferredSpotifyItems({
+    type,
+  });
+
+  sendJson(response, 200, items);
+};
+
 const handleTransferRequest = async (
   request: IncomingMessage,
   response: ServerResponse,
@@ -645,46 +1157,25 @@ const handleTransferRequest = async (
     return;
   }
 
-  if (body.type === "playlists") {
-    const spotifyPlaylists = await getAllUserPlaylists(spotifyAccessToken);
-    const selectedPlaylists = spotifyPlaylists.filter((playlist) => itemIds.includes(playlist.id));
-    const result = await transferSelectedPlaylists({
-      countryCode: tidalSession.countryCode,
-      spotifyAccessToken,
-      spotifyPlaylists: selectedPlaylists,
-      tidalAccessToken: tidalSession.accessToken,
-    });
-    sendJson(response, 200, { result, type: body.type });
+  if (body.type !== "playlists" && body.type !== "albums" && body.type !== "artists") {
+    sendJson(response, 400, { error: "unsupported_transfer_type" });
     return;
   }
 
-  if (body.type === "albums") {
-    const spotifyAlbums = await getAllUserSavedAlbums(spotifyAccessToken);
-    const selectedAlbums = spotifyAlbums.filter((savedAlbum) => itemIds.includes(savedAlbum.album.id));
-    const result = await transferSelectedAlbums({
-      countryCode: tidalSession.countryCode,
-      spotifyAlbums: selectedAlbums,
-      tidalAccessToken: tidalSession.accessToken,
-      tidalUserId: tidalSession.userId,
-    });
-    sendJson(response, 200, { result, type: body.type });
-    return;
-  }
+  const transferJob = createTransferJob(body.type);
+  transferJobs.set(transferJob.id, transferJob);
 
-  if (body.type === "artists") {
-    const spotifyArtists = await getAllFollowedArtists(spotifyAccessToken);
-    const selectedArtists = spotifyArtists.filter((artist) => itemIds.includes(artist.id));
-    const result = await transferSelectedArtists({
-      countryCode: tidalSession.countryCode,
-      spotifyArtists: selectedArtists,
-      tidalAccessToken: tidalSession.accessToken,
-      tidalUserId: tidalSession.userId,
-    });
-    sendJson(response, 200, { result, type: body.type });
-    return;
-  }
+  void runTransferJob({
+    countryCode: tidalSession.countryCode,
+    itemIds,
+    jobId: transferJob.id,
+    spotifyAccessToken,
+    tidalAccessToken: tidalSession.accessToken,
+    tidalUserId: tidalSession.userId,
+    type: body.type,
+  });
 
-  sendJson(response, 400, { error: "unsupported_transfer_type" });
+  sendJson(response, 202, { jobId: transferJob.id, type: body.type });
 };
 
 const handleApiRequest = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
@@ -748,6 +1239,29 @@ const handleApiRequest = async (request: IncomingMessage, response: ServerRespon
     return;
   }
 
+  if (requestUrl.pathname === "/api/cache/status") {
+    sendJson(response, 200, getTransferCacheStatus());
+    return;
+  }
+
+  if (requestUrl.pathname === "/api/cache/load") {
+    sendJson(response, 200, getCachedSpotifyCollections());
+    return;
+  }
+
+  if (requestUrl.pathname === "/api/cache/refresh" && request.method === "POST") {
+    const accessToken = await getAuthorizedSpotifyAccessToken(request, response);
+
+    if (!accessToken) {
+      sendJson(response, 401, { error: "spotify_not_authenticated" });
+      return;
+    }
+
+    const collections = await loadAllSpotifyCollections(accessToken);
+    sendJson(response, 200, collections);
+    return;
+  }
+
   if (requestUrl.pathname === "/api/spotify/playlists") {
     const accessToken = await getAuthorizedSpotifyAccessToken(request, response);
 
@@ -757,6 +1271,7 @@ const handleApiRequest = async (request: IncomingMessage, response: ServerRespon
     }
 
     const playlists = await getAllUserPlaylists(accessToken);
+    upsertSpotifyTransferCache("playlists", playlists);
     sendJson(response, 200, playlists);
     return;
   }
@@ -770,6 +1285,7 @@ const handleApiRequest = async (request: IncomingMessage, response: ServerRespon
     }
 
     const albums = await getAllUserSavedAlbums(accessToken);
+    upsertSpotifyTransferCache("albums", albums);
     sendJson(response, 200, albums);
     return;
   }
@@ -783,6 +1299,7 @@ const handleApiRequest = async (request: IncomingMessage, response: ServerRespon
     }
 
     const artists = await getAllFollowedArtists(accessToken);
+    upsertSpotifyTransferCache("artists", artists);
     sendJson(response, 200, artists);
     return;
   }
@@ -812,6 +1329,52 @@ const handleApiRequest = async (request: IncomingMessage, response: ServerRespon
     const albumId = requestUrl.pathname.split("/")[4];
     const tracks = await getAllAlbumTracks(accessToken, albumId);
     sendJson(response, 200, tracks);
+    return;
+  }
+
+  if (requestUrl.pathname === "/api/transfer/missing" && request.method === "GET") {
+    await handleMissingTransferItemsRequest(request, response, requestUrl);
+    return;
+  }
+
+  if (requestUrl.pathname.startsWith("/api/transfer/") && request.method === "GET") {
+    const jobId = requestUrl.pathname.split("/")[3];
+    const transferJob = jobId ? transferJobs.get(jobId) : undefined;
+
+    if (!transferJob) {
+      sendJson(response, 404, { error: "transfer_job_not_found" });
+      return;
+    }
+
+    sendJson(response, 200, transferJob);
+    return;
+  }
+
+  if (requestUrl.pathname.startsWith("/api/transfer/") && requestUrl.pathname.endsWith("/cancel") && request.method === "POST") {
+    const jobId = requestUrl.pathname.split("/")[3];
+    const transferJob = jobId ? transferJobs.get(jobId) : undefined;
+
+    if (!transferJob) {
+      sendJson(response, 404, { error: "transfer_job_not_found" });
+      return;
+    }
+
+    if (transferJob.status === "completed" || transferJob.status === "failed" || transferJob.status === "cancelled") {
+      sendJson(response, 200, { ok: true, status: transferJob.status });
+      return;
+    }
+
+    updateTransferJob(jobId, (job) => ({
+      ...job,
+      progress: {
+        ...job.progress,
+        detail: "Stopping transfer...",
+      },
+      status: "cancelling",
+      updatedAt: new Date().toISOString(),
+    }));
+
+    sendJson(response, 202, { ok: true, status: "cancelling" });
     return;
   }
 

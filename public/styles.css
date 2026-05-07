@@ -451,6 +451,29 @@ button {
   font-size: 0.88rem;
 }
 
+.cache-panel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(255, 250, 242, 0.86);
+  box-shadow: 0 14px 28px rgba(23, 18, 15, 0.08);
+}
+
+.cache-panel h2 {
+  margin: 0;
+  font-size: 1.25rem;
+}
+
+.cache-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
 .transfer-layout {
   display: grid;
   gap: 22px;
@@ -499,6 +522,46 @@ button {
   gap: 16px;
 }
 
+.filter-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.filter-button {
+  padding: 7px 10px;
+  border: 1px solid rgba(23, 18, 15, 0.12);
+  border-radius: 999px;
+  background: rgba(255, 250, 242, 0.68);
+  color: var(--muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.86rem;
+}
+
+.filter-button.is-active {
+  border-color: rgba(31, 143, 87, 0.4);
+  background: rgba(31, 143, 87, 0.12);
+  color: var(--ink);
+}
+
+.filter-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.58;
+}
+
+.transfer-action-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.transfer-results {
+  display: grid;
+  gap: 10px;
+}
+
 .transfer-result {
   display: grid;
   gap: 6px;
@@ -508,9 +571,95 @@ button {
   background: rgba(31, 143, 87, 0.08);
 }
 
+.transfer-result.is-warning {
+  border-color: rgba(188, 104, 27, 0.32);
+  background: rgba(226, 137, 43, 0.16);
+}
+
+.transfer-result-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
 .transfer-result p {
   margin: 0;
   color: var(--muted);
+}
+
+.transfer-unmatched-list {
+  display: grid;
+  gap: 4px;
+  max-height: 160px;
+  margin: 6px 0 0;
+  padding: 0 0 0 18px;
+  overflow: auto;
+  color: var(--ink);
+  font-size: 0.9rem;
+}
+
+.icon-button {
+  display: inline-grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  border: 1px solid rgba(23, 18, 15, 0.12);
+  border-radius: 999px;
+  background: rgba(255, 250, 242, 0.78);
+  color: var(--ink);
+  cursor: pointer;
+  font: inherit;
+  line-height: 1;
+}
+
+.icon-button:hover {
+  border-color: rgba(23, 18, 15, 0.28);
+  background: rgba(255, 250, 242, 0.95);
+}
+
+.progress-panel {
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid rgba(23, 18, 15, 0.08);
+  border-radius: 8px;
+  background: rgba(255, 250, 242, 0.7);
+}
+
+.progress-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.progress-meta strong {
+  font-size: 1.1rem;
+}
+
+.progress-meta span,
+.progress-detail {
+  color: var(--muted);
+  font-size: 0.92rem;
+}
+
+.progress-detail {
+  margin: 0;
+}
+
+.progress-bar {
+  height: 10px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(23, 18, 15, 0.1);
+}
+
+.progress-bar-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent) 0%, #47b97b 100%);
+  transition: width 180ms ease;
 }
 
 .empty-state,
@@ -564,6 +713,11 @@ button {
   .transfer-actions {
     flex-direction: column;
     align-items: start;
+  }
+
+  .cache-panel {
+    align-items: stretch;
+    flex-direction: column;
   }
 
   .content-layout {

@@ -1,4 +1,4 @@
-const { useEffect, useMemo, useState } = React;
+const { useEffect, useMemo, useRef, useState } = React;
 
 const collectionTabs = [
   { id: "playlists", label: "Playlists" },
@@ -21,6 +21,8 @@ const fetchJson = async (url, options) => {
 
   return response.json();
 };
+
+const sleep = (delayMs) => new Promise((resolve) => window.setTimeout(resolve, delayMs));
 
 const getItemId = (item) => {
   if ("album" in item) {
@@ -275,10 +277,19 @@ const TransferPanel = ({
   onConnectSpotify,
   onConnectTidal,
   onTransfer,
+  onStopTransfer,
+  onShowAllTransferItems,
+  onShowMissingTransferItems,
+  transferProgress,
   transferBusy,
-  transferResult,
+  transferResults,
+  onDismissTransferResult,
+  transferFilterLoading,
+  transferFilterMode,
+  totalItemCount,
 }) => {
   const selectedCount = selectedIds.length;
+  const hasPreviousTransfers = transferResults.length > 0;
   const label =
     activeTab === "playlists"
       ? "playlists"
@@ -319,20 +330,87 @@ const TransferPanel = ({
           </div>
         </div>
         <div className="transfer-actions">
-          <p className="status-line">{selectedCount} selected</p>
-          <button
-            className="primary-button"
-            disabled={selectedCount === 0 || !spotifyAuthenticated || !tidalAuthenticated || transferBusy}
-            onClick={onTransfer}
-            type="button"
-          >
-            {transferBusy ? "Transferring..." : "TRANSFER"}
-          </button>
+          <div>
+            <p className="status-line">
+              {selectedCount} selected · {items.length} of {totalItemCount} shown
+            </p>
+            <div className="filter-buttons" aria-label="Transfer filters">
+              <button
+                className={transferFilterMode === "all" ? "filter-button is-active" : "filter-button"}
+                disabled={transferBusy || transferFilterLoading}
+                onClick={onShowAllTransferItems}
+                type="button"
+              >
+                All
+              </button>
+              <button
+                className={transferFilterMode === "missing" ? "filter-button is-active" : "filter-button"}
+                disabled={!spotifyAuthenticated || !tidalAuthenticated || transferBusy || transferFilterLoading}
+                onClick={onShowMissingTransferItems}
+                type="button"
+              >
+                {transferFilterLoading ? "Checking..." : "Not in TIDAL"}
+              </button>
+            </div>
+          </div>
+          <div className="transfer-action-buttons">
+            <button
+              className="primary-button"
+              disabled={selectedCount === 0 || !spotifyAuthenticated || !tidalAuthenticated || transferBusy}
+              onClick={onTransfer}
+              type="button"
+            >
+              {transferBusy ? "Transferring..." : hasPreviousTransfers ? "TRANSFER MORE" : "TRANSFER"}
+            </button>
+            {transferBusy ? (
+              <button className="secondary-button" onClick={onStopTransfer} type="button">
+                STOP
+              </button>
+            ) : null}
+          </div>
         </div>
-        {transferResult ? (
-          <div className="transfer-result">
-            <strong>Last transfer</strong>
-            <p>{transferResult}</p>
+        {transferBusy || transferProgress.totalSteps > 0 ? (
+          <div className="progress-panel">
+            <div className="progress-meta">
+              <strong>{transferProgress.percent}%</strong>
+              <span>
+                {transferProgress.completedSteps} / {transferProgress.totalSteps || 0} steps
+              </span>
+            </div>
+            <div aria-hidden="true" className="progress-bar">
+              <div
+                className="progress-bar-fill"
+                style={{ width: `${Math.max(0, Math.min(100, transferProgress.percent))}%` }}
+              />
+            </div>
+            <p className="progress-detail">{transferProgress.detail || "Preparing transfer..."}</p>
+          </div>
+        ) : null}
+        {transferResults.length > 0 ? (
+          <div className="transfer-results" aria-label="Transfer history">
+            {transferResults.map((result) => (
+              <div className={result.level === "warning" ? "transfer-result is-warning" : "transfer-result"} key={result.id}>
+                <div className="transfer-result-header">
+                  <strong>Last transfer</strong>
+                  <button
+                    aria-label="Dismiss transfer result"
+                    className="icon-button transfer-result-close"
+                    onClick={() => onDismissTransferResult(result.id)}
+                    type="button"
+                  >
+                    x
+                  </button>
+                </div>
+                <p>{result.message}</p>
+                {result.unmatchedItems?.length > 0 ? (
+                  <ul className="transfer-unmatched-list">
+                    {result.unmatchedItems.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ))}
           </div>
         ) : null}
       </section>
@@ -356,6 +434,8 @@ const App = () => {
   const [playlists, setPlaylists] = useState([]);
   const [albums, setAlbums] = useState([]);
   const [artists, setArtists] = useState([]);
+  const [cachePrompt, setCachePrompt] = useState(null);
+  const [collectionsReady, setCollectionsReady] = useState(false);
   const [selectedPlaylist, setSelectedPlaylist] = useState(null);
   const [selectedAlbum, setSelectedAlbum] = useState(null);
   const [selectedArtist, setSelectedArtist] = useState(null);
@@ -363,12 +443,28 @@ const App = () => {
   const [albumTracks, setAlbumTracks] = useState([]);
   const [detailLoading, setDetailLoading] = useState(false);
   const [transferBusy, setTransferBusy] = useState(false);
-  const [transferResult, setTransferResult] = useState("");
+  const [transferFilterLoading, setTransferFilterLoading] = useState(false);
+  const [transferFilterMode, setTransferFilterMode] = useState("all");
+  const [missingTransferItems, setMissingTransferItems] = useState({
+    albums: null,
+    artists: null,
+    playlists: null,
+  });
+  const [transferResults, setTransferResults] = useState([]);
+  const [currentTransferJobId, setCurrentTransferJobId] = useState(null);
+  const [transferProgress, setTransferProgress] = useState({
+    completedSteps: 0,
+    detail: "",
+    logs: [],
+    percent: 0,
+    totalSteps: 0,
+  });
   const [selectedTransferIds, setSelectedTransferIds] = useState({
     albums: [],
     artists: [],
     playlists: [],
   });
+  const loggedTransferEntriesRef = useRef(0);
 
   const loadStatus = async () => {
     setLoading(true);
@@ -380,6 +476,77 @@ const App = () => {
       setTidalAuthenticated(status.tidalAuthenticated);
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Unable to load status");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const applyCollections = (collections) => {
+    setPlaylists(collections.playlists ?? []);
+    setAlbums(collections.albums ?? []);
+    setArtists(collections.artists ?? []);
+    setSelectedPlaylist(null);
+    setSelectedAlbum(null);
+    setSelectedArtist(null);
+    setPlaylistTracks([]);
+    setAlbumTracks([]);
+    setMissingTransferItems({ albums: null, artists: null, playlists: null });
+    setCollectionsReady(true);
+  };
+
+  const initializeCollections = async () => {
+    if (!spotifyAuthenticated) {
+      setCollectionsReady(false);
+      return;
+    }
+
+    setLoading(true);
+    setError("");
+
+    try {
+      const cacheStatus = await fetchJson("/api/cache/status");
+
+      if (cacheStatus.collectionsExist) {
+        setCachePrompt(cacheStatus);
+        setCollectionsReady(false);
+        return;
+      }
+
+      const collections = await fetchJson("/api/cache/refresh", { method: "POST" });
+      applyCollections(collections);
+      setCachePrompt(null);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Unable to initialize collections");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const loadCachedCollections = async () => {
+    setLoading(true);
+    setError("");
+
+    try {
+      const collections = await fetchJson("/api/cache/load");
+      applyCollections(collections);
+      setCachePrompt(null);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Unable to load cached collections");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const refreshCachedCollections = async () => {
+    setLoading(true);
+    setError("");
+
+    try {
+      const collections = await fetchJson("/api/cache/refresh", { method: "POST" });
+      applyCollections(collections);
+      setCachePrompt(null);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Unable to reload Spotify collections");
     } finally {
       setLoading(false);
     }
@@ -404,6 +571,11 @@ const App = () => {
         setArtists(data);
         setSelectedArtist(null);
       }
+
+      setMissingTransferItems((current) => ({
+        ...current,
+        [collectionType]: null,
+      }));
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Unable to load collection");
     } finally {
@@ -416,12 +588,26 @@ const App = () => {
   }, []);
 
   useEffect(() => {
-    if (!spotifyAuthenticated) {
-      return;
-    }
+    initializeCollections();
+  }, [spotifyAuthenticated]);
 
-    loadCollection(activeTab);
-  }, [activeTab, spotifyAuthenticated]);
+  useEffect(() => {
+    setTransferFilterMode("all");
+  }, [activeTab]);
+
+  useEffect(() => {
+    const nextLogs = transferProgress.logs.slice(loggedTransferEntriesRef.current);
+
+    nextLogs.forEach((entry) => {
+      console.log("[TIDAL transfer]", entry.message, {
+        detail: entry.detail,
+        payload: entry.payload,
+        timestamp: entry.timestamp,
+      });
+    });
+
+    loggedTransferEntriesRef.current = transferProgress.logs.length;
+  }, [transferProgress]);
 
   const loadPlaylistTracks = async (playlist) => {
     setSelectedPlaylist(playlist);
@@ -475,6 +661,8 @@ const App = () => {
     setPlaylists([]);
     setAlbums([]);
     setArtists([]);
+    setCachePrompt(null);
+    setCollectionsReady(false);
     setSelectedTransferIds({ albums: [], artists: [], playlists: [] });
   };
 
@@ -497,13 +685,80 @@ const App = () => {
     });
   };
 
-  const handleTransfer = async () => {
-    setTransferBusy(true);
-    setTransferResult("");
+  const applyVisibleSelectionLimit = (visibleItems) => {
+    const visibleIds = new Set(visibleItems.map(getItemId));
+    setSelectedTransferIds((current) => ({
+      ...current,
+      [activeTab]: current[activeTab].filter((itemId) => visibleIds.has(itemId)),
+    }));
+  };
+
+  const handleShowAllTransferItems = () => {
+    setTransferFilterMode("all");
+  };
+
+  const handleShowMissingTransferItems = async () => {
+    setTransferFilterLoading(true);
     setError("");
 
     try {
-      const data = await fetchJson("/api/transfer", {
+      const missingItems =
+        missingTransferItems[activeTab] ??
+        (await fetchJson(`/api/transfer/missing?type=${encodeURIComponent(activeTab)}`));
+
+      setMissingTransferItems((current) => ({
+        ...current,
+        [activeTab]: missingItems,
+      }));
+      setTransferFilterMode("missing");
+      applyVisibleSelectionLimit(missingItems);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Unable to filter TIDAL items");
+    } finally {
+      setTransferFilterLoading(false);
+    }
+  };
+
+  const resetTransferProgress = () => {
+    setTransferProgress({
+      completedSteps: 0,
+      detail: "",
+      logs: [],
+      percent: 0,
+      totalSteps: 0,
+    });
+  };
+
+  const addTransferResult = ({ level = "success", message, unmatchedItems = [] }) => {
+    setTransferResults((current) => [
+      {
+        id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        level,
+        message,
+        unmatchedItems,
+      },
+      ...current,
+    ]);
+  };
+
+  const dismissTransferResult = (resultId) => {
+    setTransferResults((current) => current.filter((result) => result.id !== resultId));
+  };
+
+  const handleTransfer = async () => {
+    setTransferBusy(true);
+    setError("");
+    loggedTransferEntriesRef.current = 0;
+    setTransferProgress({
+      completedSteps: 0,
+      detail: "Queued",
+      logs: [],
+      percent: 0,
+      totalSteps: 0,
+    });
+
+    try {
+      const startResponse = await fetchJson("/api/transfer", {
         body: JSON.stringify({
           itemIds: selectedTransferIds[activeTab],
           type: activeTab,
@@ -513,29 +768,89 @@ const App = () => {
         },
         method: "POST",
       });
+      setCurrentTransferJobId(startResponse.jobId);
+      let jobSnapshot = null;
+
+      while (true) {
+        jobSnapshot = await fetchJson(`/api/transfer/${startResponse.jobId}`);
+        setTransferProgress({
+          completedSteps: jobSnapshot.progress.completedSteps,
+          detail: jobSnapshot.progress.detail,
+          logs: jobSnapshot.logs,
+          percent: jobSnapshot.progress.percent,
+          totalSteps: jobSnapshot.progress.totalSteps,
+        });
+
+        if (
+          jobSnapshot.status === "completed" ||
+          jobSnapshot.status === "failed" ||
+          jobSnapshot.status === "cancelled"
+        ) {
+          break;
+        }
+
+        await sleep(700);
+      }
+
+      if (jobSnapshot.status === "cancelled") {
+        addTransferResult({ message: "Transfer stopped.", level: "warning" });
+        resetTransferProgress();
+        return;
+      }
+
+      if (jobSnapshot.status === "failed") {
+        throw new Error(jobSnapshot.error || "Unable to transfer selection");
+      }
 
       if (activeTab === "playlists") {
-        const transferredCount = data.result.length;
-        const skippedTracks = data.result.reduce(
-          (total, playlistResult) => total + playlistResult.skippedTracks.length,
-          0,
+        const transferredCount = jobSnapshot.result.length;
+        const unmatchedItems = jobSnapshot.result.flatMap((playlistResult) =>
+          playlistResult.skippedTracks.map((track) => `${track.name} - ${track.artistNames.join(", ") || playlistResult.spotifyPlaylist.owner.display_name || "Unknown creator"}`),
         );
-        setTransferResult(
-          `${transferredCount} playlists transferred. ${skippedTracks} tracks could not be matched in TIDAL.`,
-        );
+        addTransferResult({
+          level: unmatchedItems.length > 0 ? "warning" : "success",
+          message: `${transferredCount} playlists transferred. ${unmatchedItems.length} tracks could not be matched in TIDAL.`,
+          unmatchedItems,
+        });
       } else if (activeTab === "albums") {
-        setTransferResult(
-          `${data.result.transferredAlbumIds.length} albums transferred. ${data.result.skipped.length} albums could not be matched in TIDAL.`,
-        );
+        const unmatchedItems = jobSnapshot.result.skipped.map((album) => `${album.name} - ${album.artistNames.join(", ") || "Unknown artist"}`);
+        addTransferResult({
+          level: unmatchedItems.length > 0 ? "warning" : "success",
+          message: `${jobSnapshot.result.transferredAlbumIds.length} albums transferred. ${jobSnapshot.result.skipped.length} albums could not be matched in TIDAL.`,
+          unmatchedItems,
+        });
       } else {
-        setTransferResult(
-          `${data.result.transferredArtistIds.length} artists transferred. ${data.result.skipped.length} artists could not be matched in TIDAL.`,
-        );
+        const unmatchedItems = jobSnapshot.result.skipped.map((artist) => `${artist.name} - Artist`);
+        addTransferResult({
+          level: unmatchedItems.length > 0 ? "warning" : "success",
+          message: `${jobSnapshot.result.transferredArtistIds.length} artists transferred. ${jobSnapshot.result.skipped.length} artists could not be matched in TIDAL.`,
+          unmatchedItems,
+        });
       }
+
+      setMissingTransferItems((current) => ({
+        ...current,
+        [activeTab]: null,
+      }));
+      setTransferFilterMode("all");
+      resetTransferProgress();
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Unable to transfer selection");
     } finally {
+      setCurrentTransferJobId(null);
       setTransferBusy(false);
+    }
+  };
+
+  const handleStopTransfer = async () => {
+    if (!currentTransferJobId) {
+      return;
+    }
+
+    try {
+      await fetchJson(`/api/transfer/${currentTransferJobId}/cancel`, { method: "POST" });
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Unable to stop transfer");
     }
   };
 
@@ -552,6 +867,15 @@ const App = () => {
   const currentTracks = activeTab === "playlists" ? playlistTracks : albumTracks;
   const backgroundImage = getSelectedBackgroundImage(currentSelection);
   const activeTransferIds = useMemo(() => selectedTransferIds[activeTab], [activeTab, selectedTransferIds]);
+  const transferItems =
+    transferFilterMode === "missing" && missingTransferItems[activeTab] !== null
+      ? missingTransferItems[activeTab]
+      : currentItems;
+  const visibleTransferIds = useMemo(() => new Set(transferItems.map(getItemId)), [transferItems]);
+  const visibleActiveTransferIds = activeTransferIds.filter((itemId) => visibleTransferIds.has(itemId));
+  const cacheSummary = cachePrompt
+    ? `${cachePrompt.collections.playlists.count} playlists, ${cachePrompt.collections.albums.count} albums, ${cachePrompt.collections.artists.count} artists`
+    : "";
 
   return (
     <main className="app-shell">
@@ -638,7 +962,26 @@ const App = () => {
         {!loading && !error && !spotifyAuthenticated ? (
           <p className="empty-state">Connect Spotify to load playlists, albums and followed artists.</p>
         ) : null}
-        {!loading && !error && spotifyAuthenticated && workspace === "browse" ? (
+        {!loading && !error && spotifyAuthenticated && workspace === "browse" && cachePrompt ? (
+          <section className="cache-panel">
+            <div>
+              <p className="detail-kicker">Saved collections found</p>
+              <h2>Use local transfer collections?</h2>
+              <p className="detail-subtitle">
+                Found {cacheSummary} in .tmp. Continue with them to preserve transfer state, or reload from Spotify.
+              </p>
+            </div>
+            <div className="cache-actions">
+              <button className="primary-button" onClick={loadCachedCollections} type="button">
+                Continue
+              </button>
+              <button className="secondary-button" onClick={refreshCachedCollections} type="button">
+                Reload from Spotify
+              </button>
+            </div>
+          </section>
+        ) : null}
+        {!loading && !error && spotifyAuthenticated && workspace === "browse" && collectionsReady ? (
           <div className="content-layout">
             <LibraryGrid
               activeId={
@@ -673,19 +1016,27 @@ const App = () => {
             )}
           </div>
         ) : null}
-        {!loading && !error && spotifyAuthenticated && workspace === "transfer" ? (
+        {!loading && !error && spotifyAuthenticated && workspace === "transfer" && collectionsReady ? (
           <TransferPanel
             activeTab={activeTab}
-            items={currentItems}
+            items={transferItems}
             onConnectSpotify={handleConnectSpotify}
             onConnectTidal={handleConnectTidal}
+            onDismissTransferResult={dismissTransferResult}
+            onShowAllTransferItems={handleShowAllTransferItems}
+            onShowMissingTransferItems={handleShowMissingTransferItems}
+            onStopTransfer={handleStopTransfer}
             onToggle={toggleTransferSelection}
             onTransfer={handleTransfer}
-            selectedIds={activeTransferIds}
+            selectedIds={visibleActiveTransferIds}
             spotifyAuthenticated={spotifyAuthenticated}
             tidalAuthenticated={tidalAuthenticated}
+            totalItemCount={currentItems.length}
+            transferFilterLoading={transferFilterLoading}
+            transferFilterMode={transferFilterMode}
+            transferProgress={transferProgress}
             transferBusy={transferBusy}
-            transferResult={transferResult}
+            transferResults={transferResults}
           />
         ) : null}
       </section>
